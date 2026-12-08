@@ -222,18 +222,38 @@ helper, used to crash Weston; see below).
 ```
 
 It replaces the binaries in place (originals kept in `bin\unpatched-<version>`)
-because `lwm start`/`restart` launch the daemon from the CLI's own folder, which
+because `lwm run` launches the daemon from the CLI's own folder, which
 is on the machine `PATH`. A LeopardWM update brings back unpatched binaries:
 run it again (`-Status` then says so, and `-Revert` refuses to put older
 originals over the update).
 
-The patch is made against LeopardWM 0.3.4 and applies to every release back to
-0.2.13. To keep it applying as LeopardWM changes, the helpers and their test live
-in a new file (`wslg_toplevel.rs`), and each class-skip call site changes on one
-line. If plain `git apply` fails, the script retries with a 3-way merge. After
-applying, it fails the build if any `should_skip_window_by_class(` call outside
-tests lacks the WSLg guard, so a call site LeopardWM adds later can't quietly
-keep skipping WSLg windows.
+The current patch is made against LeopardWM **0.4.3**. Version 0.4.1 moved class
+exclusions into a shared `should_skip_window_class` predicate and changed the
+event filter to return its negation. The patch passes each window's title into
+that predicate and adds the WSLg exception there. This preserves the new app-dialog
+exception and covers startup, live window lookup, events, managed-window checks,
+and both inspection paths without reversing the event filter's meaning.
+The compiler requires every caller to supply a title. Untitled RAIL popups remain
+excluded, and the sidecar tests exercise the shared predicate as well as the title
+classifier.
+
+For versions older than 0.4, the script selects
+`leopardwm-allow-rail-legacy.patch`, the unchanged 0.3.4 patch. Clean application
+and the class-filter guard have been checked on 0.3.4, 0.3.5, and 0.4.1-0.4.3. If plain
+`git apply` fails, the script still retries with a 3-way merge. The post-apply
+check recognizes the guarded 0.4 predicate and legacy inline guards, and rejects
+new raw class-filter bypasses.
+
+Run the script regressions without building, stopping LeopardWM, or requesting UAC:
+
+```powershell
+.\patches\leopardwm\test-patch-leopardwm.ps1
+# Also apply both patches to clean exports of the locally cached release tags:
+.\patches\leopardwm\test-patch-leopardwm.ps1 -SourceRepo "$env:LOCALAPPDATA\wslg-resize-fix\LeopardWM"
+```
+
+These checks cover patch application and script guards, not desktop behavior or a
+complete Rust build. The normal patch command builds before replacing binaries.
 
 ## Known issues
 
