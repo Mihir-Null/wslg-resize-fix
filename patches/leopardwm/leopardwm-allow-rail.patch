@@ -1,72 +1,111 @@
 diff --git a/crates/platform_win32/src/enumeration.rs b/crates/platform_win32/src/enumeration.rs
-index 5f5ff7d..4859920 100644
+index 50b533b..f0fa28b 100644
 --- a/crates/platform_win32/src/enumeration.rs
 +++ b/crates/platform_win32/src/enumeration.rs
-@@ -70,7 +70,9 @@ pub fn is_excluded_topmost_popup_hwnd(hwnd: WindowId) -> bool {
- pub fn is_excluded_window_class_hwnd(hwnd: WindowId) -> bool {
-     let mut class_buf = [0u16; 256];
-     let class_len = unsafe { GetClassNameW(HWND(hwnd as *mut c_void), &mut class_buf) };
--    should_skip_window_by_class(&String::from_utf16_lossy(&class_buf[..class_len as usize]))
-+    let class_name = String::from_utf16_lossy(&class_buf[..class_len as usize]);
-+    let hwnd = HWND(hwnd as *mut c_void);
-+    should_skip_window_by_class(&class_name) && !crate::wslg_toplevel::is_wslg_toplevel_hwnd(&class_name, hwnd)
+@@ -97,15 +97,23 @@ pub fn is_excluded_window_class_hwnd(hwnd: WindowId) -> bool {
+     let hwnd = HWND(hwnd as *mut c_void);
+     let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 };
+     let has_owner = unsafe { GetWindow(hwnd, GW_OWNER) }.is_ok_and(|owner| !owner.is_invalid());
+-    should_skip_window_class(&class_name, ex_style, has_owner)
++    let title = get_window_title(hwnd.0 as WindowId);
++    should_skip_window_class(&class_name, ex_style, has_owner, &title)
  }
  
- /// Get info for a single window handle with relaxed filters.
-@@ -127,7 +129,7 @@ pub fn get_window_info(hwnd_id: WindowId) -> Option<WindowInfo> {
+ fn is_app_dialog(class_name: &str, ex_style: u32, has_owner: bool) -> bool {
+     class_name == "#32770" && ex_style & WS_EX_APPWINDOW.0 != 0 && !has_owner
+ }
+ 
+-pub(crate) fn should_skip_window_class(class_name: &str, ex_style: u32, has_owner: bool) -> bool {
+-    should_skip_window_by_class(class_name) && !is_app_dialog(class_name, ex_style, has_owner)
++pub(crate) fn should_skip_window_class(
++    class_name: &str,
++    ex_style: u32,
++    has_owner: bool,
++    title: &str,
++) -> bool {
++    should_skip_window_by_class(class_name)
++        && !is_app_dialog(class_name, ex_style, has_owner)
++        && !crate::wslg_toplevel::is_wslg_toplevel(class_name, title)
+ }
+ 
+ /// Read a window title without admission or visibility filtering.
+@@ -166,7 +174,7 @@ pub fn get_window_info(hwnd_id: WindowId) -> Option<WindowInfo> {
              String::new()
          };
  
--        if should_skip_window_by_class(&class_name) {
-+        if should_skip_window_by_class(&class_name) && !crate::wslg_toplevel::is_wslg_toplevel_hwnd(&class_name, hwnd) {
+-        if should_skip_window_class(&class_name, ex_style, has_owner) {
++        if should_skip_window_class(&class_name, ex_style, has_owner, &title) {
              return None;
          }
  
-@@ -450,7 +452,7 @@ unsafe extern "system" fn enum_windows_callback(hwnd: HWND, lparam: LPARAM) -> B
+@@ -564,7 +572,7 @@ unsafe extern "system" fn enum_windows_callback(hwnd: HWND, lparam: LPARAM) -> B
          String::new()
      };
  
--    if should_skip_window_by_class(&class_name) {
-+    if should_skip_window_by_class(&class_name) && !crate::wslg_toplevel::is_wslg_toplevel_hwnd(&class_name, hwnd) {
+-    if should_skip_window_class(&class_name, ex_style, has_owner) {
++    if should_skip_window_class(&class_name, ex_style, has_owner, &title) {
          return TRUE;
      }
  
-@@ -561,7 +563,7 @@ pub(crate) fn should_emit_window_event_with_policy(
+@@ -674,7 +682,8 @@ pub(crate) fn should_emit_window_event_with_policy(
          String::new()
      };
  
--    if should_skip_window_by_class(&class_name) {
-+    if should_skip_window_by_class(&class_name) && !crate::wslg_toplevel::is_wslg_toplevel_hwnd(&class_name, hwnd) {
-         return false;
-     }
+-    !should_skip_window_class(&class_name, ex_style, has_owner)
++    let title = get_window_title(hwnd.0 as WindowId);
++    !should_skip_window_class(&class_name, ex_style, has_owner, &title)
+ }
  
+ pub(crate) fn should_emit_window_event(hwnd: HWND) -> bool {
+@@ -1268,7 +1277,7 @@ mod tests {
+             ("ApplicationFrameWindow", WS_EX_APPWINDOW.0, false, false),
+         ] {
+             assert_eq!(
+-                should_skip_window_class(class, ex_style, has_owner),
++                should_skip_window_class(class, ex_style, has_owner, ""),
+                 skipped,
+                 "class={class} ex_style={ex_style:#x} has_owner={has_owner}"
+             );
 diff --git a/crates/platform_win32/src/inspect.rs b/crates/platform_win32/src/inspect.rs
-index fbf72d5..83c1f88 100644
+index ce01f94..a1ddf81 100644
 --- a/crates/platform_win32/src/inspect.rs
 +++ b/crates/platform_win32/src/inspect.rs
-@@ -133,7 +133,7 @@ fn classify_startup(hwnd: HWND) -> Result<(), SkipReason> {
+@@ -134,7 +134,7 @@ fn classify_startup(hwnd: HWND) -> Result<(), SkipReason> {
          return Err(SkipReason::SkipTitle);
      }
      let class_name = read_class_name(hwnd);
--    if should_skip_window_by_class(&class_name) {
-+    if should_skip_window_by_class(&class_name) && !crate::wslg_toplevel::is_wslg_toplevel_hwnd(&class_name, hwnd) {
+-    if should_skip_window_class(&class_name, ex_style, has_owner) {
++    if should_skip_window_class(&class_name, ex_style, has_owner, &title) {
          return Err(SkipReason::SkipClass);
      }
      let _ = read_rect(hwnd)?;
-@@ -174,7 +174,7 @@ fn classify_live_create(hwnd: HWND) -> Result<(), SkipReason> {
-     // require_title=false: empty/skip title allowed.
+@@ -173,18 +173,17 @@ fn classify_live_create(hwnd: HWND) -> Result<(), SkipReason> {
+         return Err(SkipReason::Owned);
+     }
+     // filter_cloaked=false: cloak not checked.
+-    // require_title=false: empty/skip title allowed.
++    // require_title=false: empty/skip title allowed except for WSLg popups.
  
++    let title = read_title_best_effort(hwnd);
      let class_name = read_class_name(hwnd);
--    if should_skip_window_by_class(&class_name) {
-+    if should_skip_window_by_class(&class_name) && !crate::wslg_toplevel::is_wslg_toplevel_hwnd(&class_name, hwnd) {
+-    if should_skip_window_class(&class_name, ex_style, has_owner) {
++    if should_skip_window_class(&class_name, ex_style, has_owner, &title) {
          return Err(SkipReason::SkipClass);
      }
  
+     if is_excluded_topmost_popup(style, ex_style) {
+         return Err(SkipReason::TopmostPopup);
+     }
+-    // Title is read but empty is allowed on the live-create path.
+-    let _ = read_title_best_effort(hwnd);
+     let _ = read_rect(hwnd)?;
+     Ok(())
+ }
 diff --git a/crates/platform_win32/src/lib.rs b/crates/platform_win32/src/lib.rs
-index e250b30..947c383 100644
+index 85f7f15..78a9c5f 100644
 --- a/crates/platform_win32/src/lib.rs
 +++ b/crates/platform_win32/src/lib.rs
-@@ -45,6 +45,7 @@ mod visibility;
+@@ -48,6 +48,7 @@ mod visibility;
  mod window_identity;
  mod window_query;
  mod window_style;
@@ -76,61 +115,73 @@ index e250b30..947c383 100644
  pub use hotkeys::*;
 diff --git a/crates/platform_win32/src/wslg_toplevel.rs b/crates/platform_win32/src/wslg_toplevel.rs
 new file mode 100644
-index 0000000..621d4b3
+index 0000000..8cd3bba
 --- /dev/null
 +++ b/crates/platform_win32/src/wslg_toplevel.rs
-@@ -0,0 +1,54 @@
-+//! Local patch (wslg-resize-fix): WSLg windows (msrdc.exe `RAIL_WINDOW`) stay
-+//! excluded by class, except top-level ones, which WSLg titles
-+//! "<title> (<distro>)". WSLg popups, menus and tooltips are untitled
-+//! `RAIL_WINDOW`s with identical styles, so the title is what tells them apart.
-+//! For the Linux app to follow a tiled size, WSLg needs
+@@ -0,0 +1,66 @@
++//! Local WSLg exception for LeopardWM's shared class-admission predicate.
++//! WSLg titles top-level RAIL_WINDOWs "<title> (<distro>)"; its untitled
++//! menus and tooltips must stay excluded. Resizing admitted windows requires
 +//! https://github.com/Mihir-Null/wslg-resize-fix.
-+//!
-+//! Kept in its own file so the patch touches upstream code only at the
-+//! `should_skip_window_by_class` call sites (one line each).
-+
-+use windows::Win32::Foundation::HWND;
-+use windows::Win32::UI::WindowsAndMessaging::{GetWindowTextLengthW, GetWindowTextW};
 +
 +pub(crate) fn is_wslg_toplevel(class_name: &str, title: &str) -> bool {
 +    class_name == "RAIL_WINDOW" && title.ends_with(')') && title.contains(" (")
 +}
 +
-+/// `is_wslg_toplevel` for call sites that have no title at hand.
-+pub(crate) fn is_wslg_toplevel_hwnd(class_name: &str, hwnd: HWND) -> bool {
-+    class_name == "RAIL_WINDOW" && is_wslg_toplevel(class_name, &window_title(hwnd))
-+}
-+
-+/// Window title, or empty.
-+fn window_title(hwnd: HWND) -> String {
-+    let len = unsafe { GetWindowTextLengthW(hwnd) };
-+    if len <= 0 {
-+        return String::new();
-+    }
-+    let mut buf: Vec<u16> = vec![0; (len + 1) as usize];
-+    let n = unsafe { GetWindowTextW(hwnd, &mut buf) };
-+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
-+}
-+
 +#[cfg(test)]
 +mod tests {
 +    use super::is_wslg_toplevel;
-+    use crate::enumeration::should_skip_window_by_class;
++    use crate::enumeration::{should_skip_window_by_class, should_skip_window_class};
++    use windows::Win32::UI::WindowsAndMessaging::WS_EX_APPWINDOW;
 +
 +    #[test]
 +    fn rail_windows_are_admitted_only_with_the_wslg_distro_suffix() {
 +        assert!(should_skip_window_by_class("RAIL_WINDOW"));
-+        assert!(is_wslg_toplevel(
-+            "RAIL_WINDOW",
-+            "*scratch* - GNU Emacs at host (NixOS)"
-+        ));
-+        assert!(is_wslg_toplevel(
-+            "RAIL_WINDOW",
-+            "user@host: ~ (Ubuntu-24.04)"
-+        ));
-+        assert!(!is_wslg_toplevel("RAIL_WINDOW", "")); // popup / menu / tooltip
-+        assert!(!is_wslg_toplevel("RAIL_WINDOW", "untitled"));
++        for title in [
++            "*scratch* - GNU Emacs at host (NixOS)",
++            "user@host: ~ (Ubuntu-24.04)",
++        ] {
++            assert!(is_wslg_toplevel("RAIL_WINDOW", title));
++            assert!(!should_skip_window_class("RAIL_WINDOW", 0, false, title));
++        }
++        for title in ["", "untitled"] {
++            assert!(!is_wslg_toplevel("RAIL_WINDOW", title));
++            assert!(should_skip_window_class("RAIL_WINDOW", 0, false, title));
++        }
 +        assert!(!is_wslg_toplevel("Chrome_WidgetWin_1", "page (site)"));
++    }
++
++    #[test]
++    fn other_exclusions_and_the_app_dialog_exception_are_preserved() {
++        assert!(should_skip_window_class(
++            "Shell_TrayWnd",
++            0,
++            false,
++            "Taskbar (NixOS)"
++        ));
++        assert!(should_skip_window_class(
++            "#32770",
++            0,
++            false,
++            "Dialog (NixOS)"
++        ));
++        assert!(should_skip_window_class(
++            "#32770",
++            WS_EX_APPWINDOW.0,
++            true,
++            "Dialog"
++        ));
++        assert!(!should_skip_window_class(
++            "#32770",
++            WS_EX_APPWINDOW.0,
++            false,
++            "Dialog"
++        ));
++        assert!(!should_skip_window_class(
++            "Chrome_WidgetWin_1",
++            0,
++            false,
++            "Page"
++        ));
 +    }
 +}

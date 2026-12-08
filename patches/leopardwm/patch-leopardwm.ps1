@@ -9,14 +9,14 @@
     2. check out the tag matching the installed leopardwm.exe version (or -Version)
     3. apply leopardwm-allow-rail.patch (tile WSLg top-level windows, i.e. RAIL_WINDOWs
      titled "<title> (<distro>)"; WSLg popups/menus/tooltips stay untiled), 3-way if it
-     doesn't apply as-is; check every class-skip call site got the guard; cargo build --release
+     doesn't apply as-is; check the class-skip policy is guarded; cargo build --release
     4. stop LeopardWM, then (elevated, one UAC prompt) move the original
        leopardwm.exe / leopardwm-watchdog.exe / leopardwm-cli.exe / lwm.exe into
        <install>\bin\unpatched-<version>\ and copy the patched ones in
     5. start LeopardWM again (as you, not elevated)
 
   Replacing the files in place (rather than running a copy from elsewhere) matters:
-  `lwm start`/`restart` launch the daemon from the CLI's own folder, and that folder is
+  `lwm run` launches the daemon from the CLI's own folder, and that folder is
   on the machine PATH, which a per-user PATH can't override.
 
   Running executables (e.g. yasb's `lwm subscribe`) can be renamed but not overwritten,
@@ -35,7 +35,7 @@ param(
   [switch]$Revert,
   [switch]$Status,
   [switch]$NoBuild,                                   # install the already-built copy (e.g. after a declined UAC prompt)
-  [string]$Version,                                   # e.g. 0.3.0 (default: installed version)
+  [string]$Version,                                   # e.g. 0.4.3 (default: installed version)
   [string]$InstallDir = 'C:\Program Files\LeopardWM',
   [string]$Repo = 'https://github.com/jcardama/LeopardWM.git',
   # internal: the elevated half
@@ -50,7 +50,6 @@ $Src = Join-Path $Work 'LeopardWM'
 $Exes = 'leopardwm.exe', 'leopardwm-watchdog.exe', 'leopardwm-cli.exe', 'lwm.exe'
 $Bin = Join-Path $InstallDir 'bin'
 $Marker = Join-Path $Bin 'wslg-resize-fix.patched'    # records what we installed
-$PatchFor = '0.3.4'                                   # LeopardWM release leopardwm-allow-rail.patch was made against (applies back to 0.2.13)
 
 # --- elevated half: only file moves/copies inside the install dir ----------------
 if ($Elevated) {
@@ -81,13 +80,34 @@ function Hash([string]$Path) {
   try { $f = [IO.File]::OpenRead($Path); try { [BitConverter]::ToString($sha.ComputeHash($f)) } finally { $f.Dispose() } }
   finally { $sha.Dispose() }
 }
-# A patch can apply and still miss a class-skip call site LeopardWM added since, which would
-# quietly keep skipping WSLg windows there. So after applying, every non-test call must carry
-# the WSLg guard on its own line (the patch keeps each guarded call on one line for this).
+# 0.4.1 introduced a shared class policy (including an app-dialog exception).
+# Keep the older patch for 0.2/0.3; the current patch supplies titles to the shared
+# policy, so the compiler also checks every caller, including the negated event filter.
+function Get-PatchInfo([string]$Release, [string]$PatchDir) {
+  if ([version]$Release -lt [version]'0.4.0') {
+    return [pscustomobject]@{ Path = Join-Path $PatchDir 'leopardwm-allow-rail-legacy.patch'; BaseVersion = '0.3.4' }
+  }
+  [pscustomobject]@{ Path = Join-Path $PatchDir 'leopardwm-allow-rail.patch'; BaseVersion = '0.4.3' }
+}
+# Every raw class exclusion must either have the legacy inline WSLg guard or
+# belong to the exact guarded 0.4 policy. Keep checking for new raw bypasses.
 function Assert-ClassSkipsGuarded([string]$Root) {
-  $bad = Get-ChildItem (Join-Path $Root 'crates') -Recurse -Filter *.rs |
-    Select-String -Pattern 'should_skip_window_by_class\(' |
-    Where-Object { $_.Line -notmatch 'fn should_skip_window_by_class|should_skip_window_by_class\("|is_wslg_toplevel' }
+  $centralGuard = 'should_skip_window_by_class\(class_name\)\s*&&\s*!is_app_dialog\(class_name, ex_style, has_owner\)\s*&&\s*!crate::wslg_toplevel::is_wslg_toplevel\(class_name, title\)'
+  $bad = @(foreach ($file in Get-ChildItem -LiteralPath (Join-Path $Root 'crates') -Recurse -Filter *.rs) {
+    $code = Get-Content -LiteralPath $file.FullName -Raw
+    # Only enumeration.rs owns this shared predicate. Preserve line numbers.
+    if ($file.FullName -eq (Join-Path $Root 'crates\platform_win32\src\enumeration.rs')) {
+      $code = [regex]::Replace($code, $centralGuard, { param($match) $match.Value -replace '[^\r\n]', ' ' })
+    }
+    $lineNumber = 0
+    foreach ($line in ($code -split '\r?\n')) {
+      $lineNumber++
+      if ($line -match 'should_skip_window_by_class\(' -and
+          $line -notmatch 'fn should_skip_window_by_class|should_skip_window_by_class\("|is_wslg_toplevel') {
+        [pscustomobject]@{ Path = $file.FullName; LineNumber = $lineNumber; Line = $line }
+      }
+    }
+  })
   if ($bad) {
     $sites = ($bad | ForEach-Object { "  $($_.Path.Substring($Root.Length + 1)):$($_.LineNumber): $($_.Line.Trim())" }) -join "`n"
     throw "call sites of should_skip_window_by_class without the WSLg guard (LeopardWM added them; update the patch):`n$sites"
@@ -156,7 +176,9 @@ $stage = Join-Path $Work "leopardwm-patched-$Version"
 if ($NoBuild) {
   if (-not (Test-Path (Join-Path $stage 'leopardwm.exe'))) { throw "no staged build in $stage; run without -NoBuild" }
 } else {
-$patch = Join-Path $PSScriptRoot 'leopardwm-allow-rail.patch'
+$patchInfo = Get-PatchInfo $Version $PSScriptRoot
+$patch = $patchInfo.Path
+$PatchFor = $patchInfo.BaseVersion
 Write-Host "== LeopardWM $tag + $(Split-Path $patch -Leaf)"
 if (-not (Test-Path (Join-Path $Src '.git'))) { git clone -q $Repo $Src; if ($LASTEXITCODE) { throw 'git clone failed' } }
 git -C $Src fetch -q --tags origin; if ($LASTEXITCODE) { throw 'git fetch failed' }
