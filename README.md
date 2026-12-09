@@ -156,7 +156,10 @@ forward to the matching build or to the stock module. Messages go to
 **Build.** `linux/build-shell.sh` runs *inside* the WSLg system distro (Azure
 Linux): a throwaway `tdnf --installroot` build root in its `/tmp`, overlaid with
 WSLg's own FreeRDP/rdpapplist/WSL-stub headers and libs, configured with WSLg's
-Dockerfile meson flags. Before publishing, it checks each module exports exactly
+Dockerfile meson flags. It fails if meson dropped a feature the stock modules
+have because an optional dependency was missing (`HAVE_FREERDP_RDPAPPLIST_H`:
+without it the backend never sends the distro's apps to the Windows Start menu;
+`HAVE_WINPR`, `HAVE_GLIB`, `HAVE_LIBRSVG2`). Before publishing, it checks each module exports exactly
 what stock does and that every new import (name *and* symbol version) is
 exported by a library the stock module already links, taken from the live
 system distro. Shims must import only from the live libc. Building from the
