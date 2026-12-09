@@ -53,15 +53,34 @@ for d in freerdp2 winpr2 rdpapplist wsl; do
 done
 cp -a /usr/lib/libfreerdp* /usr/lib/libwinpr* "$BR/usr/lib/"
 mkdir -p "$BR/usr/lib/pkgconfig"
-for pc in freerdp2 freerdp-server2 winpr2 winpr-tools2; do
-  [ -e "/usr/lib/pkgconfig/$pc.pc" ] && cp -a "/usr/lib/pkgconfig/$pc.pc" "$BR/usr/lib/pkgconfig/"
+# rdpapplist.pc matters: without it meson silently leaves HAVE_FREERDP_RDPAPPLIST_H
+# unset, rdp-backend.so never opens the AppList channel, and Windows gets no
+# Start menu entries for the distro's .desktop files. Step 5 checks for it.
+for pc in freerdp2 freerdp-server2 winpr2 winpr-tools2 rdpapplist; do
+  for d in /usr/lib/pkgconfig /usr/lib64/pkgconfig /usr/share/pkgconfig; do
+    [ -e "$d/$pc.pc" ] && { cp -a "$d/$pc.pc" "$BR/usr/lib/pkgconfig/"; break; }
+  done
 done
+# Fallback if WSLg ships the rdpapplist headers but not its .pc: weston only
+# includes the headers (the server library is dlopen()ed at runtime).
+if [ ! -e "$BR/usr/lib/pkgconfig/rdpapplist.pc" ] && [ -d /usr/include/rdpapplist ]; then
+  echo "   no rdpapplist.pc in the system distro; writing a header-only one"
+  cat > "$BR/usr/lib/pkgconfig/rdpapplist.pc" <<'PC'
+prefix=/usr
+includedir=${prefix}/include
+Name: rdpapplist
+Description: RDP application list channel (headers only, synthesised by wslg-resize-fix)
+Version: 2.0.0
+Cflags: -I${includedir}
+PC
+fi
 
 # 4. Exact weston source + our patch.
 SRC="$BR/work/weston"
-# The unpacked source is reused while both the commit and the patch set are
-# unchanged; a new or edited patch means a fresh unpack.
-STAMP="$WESTON_COMMIT $(cat "$HERE"/patches/*.patch | sha256sum | cut -c1-16)"
+# The unpacked source (and its meson build dir) is reused while the commit, the
+# patch set and this script are unchanged; any change means a fresh unpack and
+# configure, so a build dir configured by an older script is never reused.
+STAMP="$WESTON_COMMIT $(cat "$HERE"/patches/*.patch "$HERE/linux/build-shell.sh" | sha256sum | cut -c1-16)"
 if [ ! -f "$SRC/.commit" ] || [ "$(cat "$SRC/.commit")" != "$STAMP" ]; then
   # The system distro's CA bundle can't verify github.com, so the tarball is
   # fetched from the user distro first (wslg-fix.ps1 build does this) into cache/.
@@ -103,6 +122,11 @@ chroot "$BR" /bin/bash -euo pipefail -c "
     -Dremoting=false -Dpipewire=false -Dshell-fullscreen=false -Dcolor-management-lcms=false \
     -Dshell-ivi=false -Dshell-kiosk=false -Ddemo-clients=false -Dsimple-clients=[] -Dtools=[] \
     -Dresize-pool=false -Dwcap-decode=false -Dtest-junit-xml=false
+  # Features WSLg's stock modules have that are silently dropped when meson
+  # cannot find an optional dependency. Missing one = a regression vs stock.
+  for f in HAVE_FREERDP_RDPAPPLIST_H HAVE_WINPR HAVE_GLIB HAVE_LIBRSVG2; do
+    grep -q \"^#define \$f\" build/config.h || { echo \"!! build/config.h lacks \$f: a dependency was not found\" >&2; exit 1; }
+  done
   ninja -C build -j$JOBS rdprail-shell/rdprail-shell.so libweston/backend-rdp/rdp-backend.so xwayland/xwayland.so
 "
 
